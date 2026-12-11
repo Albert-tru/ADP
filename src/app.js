@@ -1,5 +1,8 @@
 import { ADPEngine } from "./engine.js";
 import { clamp } from "./core.js";
+import { cameraPayloadToImageData } from "./payload/camera-payload.js";
+import { crc32Hex } from "./payload/crc32.js";
+import { lidarPayloadView } from "./payload/lidar-payload.js";
 
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
@@ -11,6 +14,8 @@ const imu = $("#imuCanvas");
 const cameraCtx = camera.getContext("2d");
 const lidarCtx = lidar.getContext("2d");
 const imuCtx = imu.getContext("2d");
+const cameraFrame = document.createElement("canvas");
+const cameraFrameCtx = cameraFrame.getContext("2d");
 let lastUi = 0;
 
 function formatBytes(bytes) {
@@ -26,68 +31,29 @@ function formatTime(ms) {
 
 function drawCamera(message, mode) {
   const { width: w, height: h } = camera;
-  const phase = message?.signal?.phase || 0;
-  const gradient = cameraCtx.createLinearGradient(0, 0, 0, h);
-  gradient.addColorStop(0, "#c6e2f2");
-  gradient.addColorStop(0.48, "#e9edf0");
-  gradient.addColorStop(0.49, "#778b68");
-  gradient.addColorStop(1, "#283039");
-  cameraCtx.fillStyle = gradient;
+  cameraCtx.fillStyle = "#10252d";
   cameraCtx.fillRect(0, 0, w, h);
-
-  cameraCtx.fillStyle = "rgba(31,48,42,.46)";
-  for (let i = 0; i < 11; i += 1) {
-    const x = i * 82 - ((phase * 7) % 82);
-    cameraCtx.beginPath();
-    cameraCtx.arc(x, h * 0.47, 52 + (i % 3) * 9, Math.PI, 0);
-    cameraCtx.fill();
+  if (message?.payload) {
+    const descriptor = message.descriptor;
+    cameraFrame.width = descriptor.width;
+    cameraFrame.height = descriptor.height;
+    cameraFrameCtx.putImageData(cameraPayloadToImageData(message.payload, descriptor), 0, 0);
+    cameraCtx.drawImage(cameraFrame, 0, 0, w, h);
   }
 
-  cameraCtx.fillStyle = "#343a40";
-  cameraCtx.beginPath();
-  cameraCtx.moveTo(w * 0.37, h * 0.47);
-  cameraCtx.lineTo(w * 0.63, h * 0.47);
-  cameraCtx.lineTo(w * 0.95, h);
-  cameraCtx.lineTo(w * 0.05, h);
-  cameraCtx.closePath();
-  cameraCtx.fill();
-
-  cameraCtx.strokeStyle = "rgba(255,255,255,.92)";
-  cameraCtx.lineWidth = 5;
-  cameraCtx.setLineDash([24, 18]);
-  cameraCtx.lineDashOffset = phase * 55;
-  for (const x of [0.44, 0.56]) {
-    cameraCtx.beginPath();
-    cameraCtx.moveTo(w * x, h * 0.52);
-    cameraCtx.lineTo(w * (x + (x < 0.5 ? -0.13 : 0.13)), h);
-    cameraCtx.stroke();
-  }
-  cameraCtx.setLineDash([]);
-
-  const carX = w * 0.49 + Math.sin(phase * 0.8) * 24;
-  const carY = h * 0.58;
-  cameraCtx.fillStyle = "#ff7a45";
-  cameraCtx.fillRect(carX - 28, carY, 56, 28);
-  cameraCtx.fillStyle = "#26323b";
-  cameraCtx.fillRect(carX - 18, carY - 12, 36, 14);
-  cameraCtx.fillStyle = "#dff4ff";
-  cameraCtx.fillRect(carX - 14, carY - 9, 28, 8);
-
-  cameraCtx.strokeStyle = mode === "replay" ? "#5b7cfa" : "#ff7a45";
-  cameraCtx.lineWidth = 2;
-  cameraCtx.strokeRect(carX - 38, carY - 22, 76, 58);
-  cameraCtx.fillStyle = cameraCtx.strokeStyle;
-  cameraCtx.font = "600 13px system-ui";
-  cameraCtx.fillText(mode === "replay" ? "REPLAY TARGET" : "TRACKED OBJECT", carX - 38, carY - 29);
-
-  cameraCtx.fillStyle = "rgba(14,22,28,.74)";
-  cameraCtx.fillRect(18, 18, 210, 56);
+  const integrity = message?.integrity;
+  const crcLabel = integrity ? (integrity.ok ? "CRC PASS" : "CRC FAIL") : (message ? `CRC ${crc32Hex(message.crc32)}` : "CRC —");
+  cameraCtx.fillStyle = "rgba(14,22,28,.78)";
+  cameraCtx.fillRect(18, 18, 250, 72);
   cameraCtx.fillStyle = "#fff";
   cameraCtx.font = "600 15px ui-monospace, monospace";
-  cameraCtx.fillText(`CAM #${message?.sequence ?? "—"}`, 32, 42);
+  cameraCtx.fillText(`CAM #${message?.sequence ?? "—"} · ${mode.toUpperCase()}`, 32, 42);
+  cameraCtx.fillStyle = integrity?.ok === false ? "#ff8f70" : "#8be2d5";
+  cameraCtx.font = "600 12px ui-monospace, monospace";
+  cameraCtx.fillText(crcLabel, 32, 62);
   cameraCtx.fillStyle = "#b9c5cd";
-  cameraCtx.font = "12px ui-monospace, monospace";
-  cameraCtx.fillText(`sensor ${message ? formatTime(message.sensorTime) : "—"}`, 32, 62);
+  cameraCtx.font = "11px ui-monospace, monospace";
+  cameraCtx.fillText(`sensor ${message ? formatTime(message.sensorTime) : "—"}`, 32, 80);
 }
 
 function drawLidar(message) {
@@ -95,36 +61,44 @@ function drawLidar(message) {
   lidarCtx.fillStyle = "#071a20";
   lidarCtx.fillRect(0, 0, w, h);
   const cx = w / 2;
-  const cy = h * 0.7;
+  const cy = h * 0.88;
+  const scale = 7.2;
   lidarCtx.strokeStyle = "rgba(87,202,189,.14)";
   lidarCtx.lineWidth = 1;
-  for (let r = 45; r < 300; r += 45) {
+  for (let range = 10; range <= 40; range += 10) {
     lidarCtx.beginPath();
-    lidarCtx.arc(cx, cy, r, Math.PI, Math.PI * 2);
+    lidarCtx.arc(cx, cy, range * scale, Math.PI, Math.PI * 2);
     lidarCtx.stroke();
   }
-  for (let a = 0; a <= 180; a += 15) {
-    const rad = (Math.PI * a) / 180;
-    lidarCtx.beginPath();
-    lidarCtx.moveTo(cx, cy);
-    lidarCtx.lineTo(cx + Math.cos(rad) * 360, cy - Math.sin(rad) * 360);
-    lidarCtx.stroke();
+  lidarCtx.strokeStyle = "rgba(87,202,189,.10)";
+  lidarCtx.beginPath();
+  lidarCtx.moveTo(cx, cy);
+  lidarCtx.lineTo(cx, 0);
+  lidarCtx.stroke();
+
+  if (message?.payload) {
+    const points = lidarPayloadView(message.payload);
+    const pointCount = points.length / 4;
+    const stride = Math.max(1, Math.floor(pointCount / 1800));
+    for (let point = 0; point < pointCount; point += stride) {
+      const offset = point * 4;
+      const forward = points[offset];
+      const lateral = points[offset + 1];
+      const height = points[offset + 2];
+      const intensity = points[offset + 3];
+      const x = cx + lateral * scale;
+      const y = cy - forward * scale;
+      if (x < 0 || x >= w || y < 0 || y >= h) continue;
+      const alpha = 0.35 + intensity * 0.65;
+      lidarCtx.fillStyle = height > -0.8 ? `rgba(255,122,69,${alpha})` : `rgba(62,220,194,${alpha})`;
+      const size = intensity > 0.8 ? 2.4 : 1.5;
+      lidarCtx.fillRect(x, y, size, size);
+    }
   }
 
-  const seed = message?.sequence ?? 0;
-  for (let i = 0; i < 520; i += 1) {
-    const angle = Math.PI + ((i * 37 + seed * 2) % 180) * Math.PI / 180;
-    const lane = i % 9;
-    const radius = 35 + ((i * 61 + seed * 17) % 275);
-    const x = cx + Math.cos(angle) * radius;
-    const y = cy + Math.sin(angle) * radius * 0.72;
-    const alpha = 0.28 + (1 - radius / 320) * 0.65;
-    lidarCtx.fillStyle = lane < 2 ? `rgba(255,122,69,${alpha})` : `rgba(62,220,194,${alpha})`;
-    lidarCtx.fillRect(x, y, lane < 2 ? 3 : 2, lane < 2 ? 3 : 2);
-  }
   lidarCtx.fillStyle = "#e9fffb";
   lidarCtx.beginPath();
-  lidarCtx.moveTo(cx, cy - 10);
+  lidarCtx.moveTo(cx, cy - 11);
   lidarCtx.lineTo(cx - 8, cy + 8);
   lidarCtx.lineTo(cx + 8, cy + 8);
   lidarCtx.closePath();
@@ -193,6 +167,7 @@ function updatePipeline(snapshot) {
   $("#transportState").textContent = snapshot.faults.network ? "3% 丢包 + 抖动" : "延迟 2–8 ms";
   $("#queueState").textContent = `水位 ${(snapshot.queueRatio * 100).toFixed(0)}%`;
   $("#writerState").textContent = snapshot.faults.congestion ? "拥堵 20 MB/s" : "稳定 120 MB/s";
+  $("#storageState").textContent = `${snapshot.storage.chunkCount} Chunk · ${formatBytes(snapshot.storage.pendingBytes)} pending`;
   $("#syncState").textContent = `窗口 ±${snapshot.sync.windowMs} ms`;
 }
 
@@ -219,13 +194,17 @@ function render(snapshot) {
   $("#throughput").textContent = snapshot.mode === "live" ? snapshot.throughputMBps.toFixed(1) : "0.0";
   $("#queueWater").textContent = `${(snapshot.queueRatio * 100).toFixed(0)}%`;
   $("#queueBytes").textContent = `${formatBytes(snapshot.queueBytes)} / ${formatBytes(snapshot.queueMaxBytes)}`;
-  $("#dropCount").textContent = (snapshot.stats.ddsDropped + snapshot.stats.queueDropped).toLocaleString();
-  $("#dropDetail").textContent = `DDS ${snapshot.stats.ddsDropped} · Queue ${snapshot.stats.queueDropped}`;
+  $("#dropCount").textContent = (snapshot.stats.ddsDropped + snapshot.stats.queueDropped + snapshot.stats.poolDropped).toLocaleString();
+  $("#dropDetail").textContent = `DDS ${snapshot.stats.ddsDropped} · Queue ${snapshot.stats.queueDropped} · Pool ${snapshot.stats.poolDropped}`;
   $("#writeP99").textContent = snapshot.writeP99.toFixed(1);
+  $("#crcFailures").textContent = snapshot.stats.crcFailures.toLocaleString();
+  $("#crcDetail").textContent = `注入 ${snapshot.stats.corruptedInjected} · 已校验回放`;
+  $("#chunkCount").textContent = snapshot.storage.chunkCount.toLocaleString();
+  $("#chunkDetail").textContent = `${formatBytes(snapshot.storage.storageBytes)} · 淘汰 ${snapshot.storage.evictedChunks}`;
   $("#syncRate").textContent = `${(snapshot.sync.rate * 100).toFixed(1)}%`;
   $("#syncDetail").textContent = `P99 ${snapshot.sync.p99.toFixed(1)} ms`;
   $("#replayClock").textContent = replaying ? `${(snapshot.replay.time / 1000).toFixed(1)}s` : "—";
-  $("#replayDetail").textContent = replaying ? `${snapshot.replay.speed}× · ${snapshot.replay.index} / ${snapshot.recordedCount}` : "等待录制数据";
+  $("#replayDetail").textContent = replaying ? `${snapshot.replay.speed}× · ${snapshot.replay.index} / ${snapshot.replay.total}` : "等待录制数据";
 
   for (const sensor of ["camera", "lidar", "imu"]) {
     const message = snapshot.latest[sensor];

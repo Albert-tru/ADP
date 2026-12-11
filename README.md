@@ -4,9 +4,42 @@ ADP 是一个面向智驾系统软件岗位的工程项目，用 C++、ROS 2、D
 
 它不是一个简单的 ROS 2 发布订阅 Demo。项目要回答的是：当车辆在路上出现误刹、漏检、传感器停发等偶发问题时，如何把现场数据可靠地记录下来，并在实验室按原始时间关系重新播放，从而复现和定位问题。
 
-> 当前状态：已完成可运行的浏览器 MVP，用于验证“模拟 → 传输 → 有界队列 → 异步写入 → 回放 → 同步 → 可视化”的完整闭环。生产版本的 C++ / ROS 2 / DDS / MCAP 实现仍按后续阶段推进；README 中的性能指标均为验收口径，不包含未经实验验证的结果。
+> 当前状态：浏览器 MVP 继续作为 Viewer 和系统语义验证；C++ 本地闭环已覆盖真实 Payload、预分配 Buffer Pool、独立 AsyncRecorder、磁盘原子 Chunk、恢复与 Manifest、索引回放、倍速调度、CRC校验、故障注入和近似时间同步。ROS 2 / DDS、标准 MCAP和浏览器实时桥接仍在后续阶段。
 
-## 0. 先运行 MVP Demo
+## 0. C++ 主工程
+
+C++ 代码位于 `cpp/`，浏览器 Demo 保持原样，不承担生产数据链路职责。
+
+```text
+cpp/
+├── include/adp/common/       # FrameEnvelope、CRC32、SensorClock
+├── include/adp/simulator/    # Camera/LiDAR/IMU Payload 生成接口
+├── include/adp/recorder/     # Buffer Pool、Ring Buffer、AsyncRecorder
+├── include/adp/storage/      # FrameCodec、内存/磁盘Chunk、原子提交与恢复
+├── include/adp/replay/       # K路归并、Seek、倍速/暂停/调度器
+├── include/adp/synchronizer/ # Camera基准近似时间同步
+├── src/                      # C++ 核心实现
+├── apps/adp_simulator.cpp    # 生成→队列→Chunk→回放→同步闭环
+└── tests/core_tests.cpp      # 无第三方依赖的核心测试
+```
+
+Linux或已经配置编译器的开发环境中执行：
+
+```bash
+cmake -S . -B build -DADP_BUILD_TESTS=ON
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+./build/cpp/adp_simulator --duration-ms 1000 --output-dir adp_recording
+./build/cpp/adp_simulator --duration-ms 1000 --replay-speed 4 \
+  --lidar-clock-fault --dds-drop --payload-corruption --imu-stop
+./build/cpp/adp_simulator --duration-ms 3000 --writer-delay-ms 20
+```
+
+当前C++里程碑先把不依赖中间件的主干跑通：`Payload → Buffer Pool → AsyncRecorder → 磁盘Chunk → Indexed Replay → Replay Scheduler → Synchronizer`。磁盘层使用自定义`.adpc`格式验证原子提交、恢复、字节边界和索引算法，并明确不冒充标准MCAP；后续由MCAP适配器替换该层。ROS 2也只放在外层Publisher/Subscriber适配器中，不侵入Payload生成器、Recorder和回放算法。
+
+> 当前Windows工作区没有安装CMake或C++编译器，因此新增C++代码只完成了源码、CMake引用和结构一致性检查，尚未在本机产生可执行文件。首次进入ROS 2 Linux环境时必须先完成编译、CTest和Sanitizer验证，再把结果作为性能或稳定性结论。
+
+## 0.1 运行浏览器 MVP Demo
 
 ### 启动
 
@@ -31,36 +64,38 @@ npm run check
 
 ### 当前 MVP 已实现
 
-- Camera 30 Hz、LiDAR 10 Hz、IMU 100 Hz 的逻辑数据生成；
-- 传感器时间戳、序列号、逻辑 Payload 大小与确定性 checksum；
-- DDS 传输延迟与随机丢包故障的行为模拟；
-- 按 Topic、按字节限容的有界 Ring Buffer；
-- 独立 Writer 的字节预算与异步排空；
-- 磁盘拥堵时队列水位上涨、丢包和内存有界行为；
-- 内存数据集录制，以及按 `log_time` 的倍速、暂停和时间跳转；
-- Camera 基准的近似时间同步与同步窗口调节；
-- Camera、LiDAR、IMU、同步时间轴、队列和分层丢包可视化；
-- 磁盘拥堵、DDS 丢包、LiDAR 时钟漂移、IMU 停发四类故障注入；
-- 6 项核心逻辑自动测试。
+- Camera 30 Hz 的 640×360 RGB8（691,200 B/帧）、LiDAR 10 Hz 的 12,000 点 XYZI float32（192,000 B/帧）、IMU 100 Hz 的 37×float64（296 B/帧）真实二进制 Payload；
+- 统一 `FrameEnvelope`：Schema、Topic、Sequence、纳秒传感器时间、故障位、Descriptor、真实 Payload 和 CRC32；
+- 可复现的 Offset、累积 Drift、Jitter 时钟模型，以及 DDS 延迟和随机丢包行为模拟；
+- 预分配 Buffer Pool 生命周期：`FREE → GENERATING → QUEUED → WRITING → RECYCLED`；
+- 固定槽位、按 Topic、按真实 `payload.byteLength` 限容的 Ring Buffer；
+- 独立 Writer 字节预算、约 8 MB Chunk、Chunk/Message 索引和 256 MB 有界 Chunk Store；
+- 基于每 Topic Cursor 与小顶堆 K 路归并的流式回放，支持倍速、暂停和索引跳转；
+- 写入前单字节篡改与回放 CRC32 校验，可证明 Payload 是否一致；
+- Camera 从 RGB Payload 生成 `ImageData`，LiDAR 从 XYZI Payload 渲染，IMU 从二进制字段解码绘图；
+- Camera 基准的近似时间同步，以及磁盘拥堵、DDS 丢包、真实时钟漂移、Payload 篡改、IMU 停发五类故障注入；
+- 19 项核心与端到端自动测试。
 
 ### Demo 操作路径
 
 1. 页面打开后自动进行实时采集和内存录制；
 2. 点击“磁盘拥堵”，观察 Writer 下降到 20 MB/s、队列水位上升及 Queue 丢包；
 3. 关闭拥堵，观察积压逐步被消化；
-4. 点击“时钟漂移”，观察 LiDAR 偏离同步窗口、同步成功率下降；
-5. 等待录制数秒后点击“回放录制”；
-6. 调整 0.5x、1x、2x、4x 倍速，或拖动时间轴跳转；
-7. 点击“返回实时采集”继续生成数据。
+4. 点击“时钟漂移”，观察 LiDAR 的 Offset 与 Drift 随时间扩大，同步成功率下降；
+5. 点击“Payload 篡改”并继续录制数秒，每秒会翻转一帧 Camera 的一个字节；
+6. 点击“回放录制”，观察 Chunk 索引回放与 `CRC FAIL`；
+7. 调整 0.5x、1x、2x、4x 倍速，或拖动时间轴执行索引跳转；
+8. 点击“返回实时采集”继续生成数据。
 
 ### MVP 能力边界
 
 当前 MVP 是**可交互的系统语义验证**，不是最终车端实现：
 
 - 浏览器内的消息调度模拟 ROS 2 / DDS 行为，但还没有真实跨进程传输；
-- 录制数据保存在内存中，遵循 MCAP 的 Message/时间字段语义，但尚未生成真实 `.mcap` 文件；
-- Payload 使用逻辑字节大小和 checksum，不在浏览器内分配数 MB 原始图像；
-- 性能数字只能用于观察相对行为，不能作为 C++ / ROS 2 生产实现的 Benchmark 结论。
+- Chunk Store、ChunkIndex 和 MessageIndex 已执行真实字节复制、偏移定位和 CRC 校验，但仍是内存实现，尚未生成标准 `.mcap` 文件；
+- Payload 已是真实 `Uint8Array` / `Float32Array` / `Float64Array`，Viewer 直接从 Payload 解码，不再使用逻辑大小或另造展示数据；
+- 256 MB 是 Demo 的内存存储上限，旧 Chunk 会被淘汰；这不是崩溃恢复或磁盘持久化；
+- 性能数字反映浏览器 JavaScript 实现，只用于验证数据路径和相对行为，不能作为 C++ / ROS 2 生产 Benchmark 结论。
 
 这一步的作用是先验证产品闭环、状态机、指标口径和 Demo 交互；下一步再逐层把模拟适配器替换成 C++、ROS 2/DDS 和 MCAP，同时保持上层数据契约与验收方式不变。
 

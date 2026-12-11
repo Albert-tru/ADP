@@ -1,6 +1,13 @@
 .workbuddy/
 node_modules/
 coverage/
+build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+adp_recording/
+*.adpc
+manifest_*.json
 *.log
 .DS_Store
 Thumbs.db

@@ -1,7 +1,9 @@
+import { BoundedByteRingBuffer } from "./ring-buffer.js";
+
 export const SENSOR_CONFIGS = Object.freeze({
-  camera: { label: "Camera", topic: "/sensor/camera", rateHz: 30, payloadBytes: 2_000_000, color: "#ff7a45", queueBytes: 24_000_000 },
-  lidar: { label: "LiDAR", topic: "/sensor/lidar", rateHz: 10, payloadBytes: 1_000_000, color: "#22b8a7", queueBytes: 8_000_000 },
-  imu: { label: "IMU", topic: "/sensor/imu", rateHz: 100, payloadBytes: 160, color: "#5b7cfa", queueBytes: 32_000 }
+  camera: { label: "Camera", topic: "/sensor/camera", rateHz: 30, payloadBytes: 640 * 360 * 3, color: "#ff7a45", queueBytes: 24 * 1024 * 1024 },
+  lidar: { label: "LiDAR", topic: "/sensor/lidar", rateHz: 10, payloadBytes: 12_000 * 16, color: "#22b8a7", queueBytes: 8 * 1024 * 1024 },
+  imu: { label: "IMU", topic: "/sensor/imu", rateHz: 100, payloadBytes: 37 * 8, color: "#5b7cfa", queueBytes: 64 * 1024 }
 });
 
 export function clamp(value, min, max) {
@@ -25,59 +27,7 @@ export function deterministicChecksum(sensor, sequence) {
   return hash >>> 0;
 }
 
-export class BoundedByteQueue {
-  constructor({ maxItems, maxBytes, policy = "drop-oldest" }) {
-    this.maxItems = maxItems;
-    this.maxBytes = maxBytes;
-    this.policy = policy;
-    this.items = [];
-    this.bytes = 0;
-    this.highWaterBytes = 0;
-    this.dropped = 0;
-  }
-
-  push(item) {
-    const size = item.payloadBytes || 0;
-    if (size > this.maxBytes) {
-      this.dropped += 1;
-      return { accepted: false, dropped: item };
-    }
-
-    let dropped = null;
-    while (this.items.length >= this.maxItems || this.bytes + size > this.maxBytes) {
-      if (this.policy === "drop-newest") {
-        this.dropped += 1;
-        return { accepted: false, dropped: item };
-      }
-      dropped = this.shift();
-      this.dropped += 1;
-    }
-
-    this.items.push(item);
-    this.bytes += size;
-    this.highWaterBytes = Math.max(this.highWaterBytes, this.bytes);
-    return { accepted: true, dropped };
-  }
-
-  shift() {
-    const item = this.items.shift() || null;
-    if (item) this.bytes -= item.payloadBytes || 0;
-    return item;
-  }
-
-  clear() {
-    this.items.length = 0;
-    this.bytes = 0;
-  }
-
-  get length() {
-    return this.items.length;
-  }
-
-  get fillRatio() {
-    return this.maxBytes ? this.bytes / this.maxBytes : 0;
-  }
-}
+export class BoundedByteQueue extends BoundedByteRingBuffer {}
 
 function closestIndex(items, timestamp) {
   let best = -1;

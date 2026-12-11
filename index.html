@@ -30,11 +30,11 @@
         <div class="hero-copy">
           <span class="eyebrow">MVP / IN-BROWSER PIPELINE</span>
           <h2>把一次“路上故障”带回实验室</h2>
-          <p>当前 Demo 在浏览器内真实执行数据生成、延迟传输、有界队列、异步 Writer、回放调度与时间窗口同步。ROS 2 / DDS / MCAP 位置已明确标注，下一阶段替换为生产实现。</p>
+          <p>浏览器内真实生成 RGB 图像字节、XYZI 点云和 37×float64 IMU，经预分配 Buffer Pool、按字节限容 Ring Buffer、8 MB Chunk 与时间索引完成记录、校验和流式回放。</p>
         </div>
         <div class="dataset-summary">
           <div><span>录制消息</span><strong id="recordedCount">0</strong></div>
-          <div><span>逻辑数据量</span><strong id="recordedBytes">0 MB</strong></div>
+          <div><span>真实 Payload</span><strong id="recordedBytes">0 MB</strong></div>
           <div><span>录制时长</span><strong id="recordedDuration">0.0 s</strong></div>
         </div>
       </section>
@@ -53,17 +53,19 @@
           <span class="flow-arrow"><em></em></span>
           <article class="stage" data-stage="writer"><span class="stage-index">04</span><div><b>Async Writer</b><small id="writerState">120 MB/s</small></div><i></i></article>
           <span class="flow-arrow"><em></em></span>
-          <article class="stage" data-stage="storage"><span class="stage-index">05</span><div><b>MCAP Contract</b><small>内存数据集模拟</small></div><i></i></article>
+          <article class="stage" data-stage="storage"><span class="stage-index">05</span><div><b>Chunk Store</b><small id="storageState">8 MB Chunk + Index</small></div><i></i></article>
           <span class="flow-arrow"><em></em></span>
           <article class="stage" data-stage="sync"><span class="stage-index">06</span><div><b>Replay + Sync</b><small id="syncState">窗口 ±55 ms</small></div><i></i></article>
         </div>
       </section>
 
       <section class="metrics-grid" aria-label="核心指标">
-        <article class="metric-card"><span>输入吞吐</span><strong id="throughput">0.0</strong><small>MB/s · 逻辑 Payload</small></article>
+        <article class="metric-card"><span>真实吞吐</span><strong id="throughput">0.0</strong><small>MB/s · 实际 Uint8Array</small></article>
         <article class="metric-card"><span>队列水位</span><strong id="queueWater">0%</strong><small id="queueBytes">0 / 32 MB</small></article>
-        <article class="metric-card"><span>分层丢包</span><strong id="dropCount">0</strong><small id="dropDetail">DDS 0 · Queue 0</small></article>
+        <article class="metric-card"><span>分层丢包</span><strong id="dropCount">0</strong><small id="dropDetail">DDS 0 · Queue 0 · Pool 0</small></article>
         <article class="metric-card"><span>写入 P99</span><strong id="writeP99">0.0</strong><small>ms · 包含排队</small></article>
+        <article class="metric-card"><span>CRC 失败</span><strong id="crcFailures">0</strong><small id="crcDetail">注入 0 · 已校验回放</small></article>
+        <article class="metric-card"><span>Chunk</span><strong id="chunkCount">0</strong><small id="chunkDetail">0 B · 淘汰 0</small></article>
         <article class="metric-card"><span>同步成功率</span><strong id="syncRate">100%</strong><small id="syncDetail">P99 0.0 ms</small></article>
         <article class="metric-card"><span>回放时钟</span><strong id="replayClock">—</strong><small id="replayDetail">等待录制数据</small></article>
       </section>
@@ -72,13 +74,13 @@
         <article class="panel sensor-panel camera-panel">
           <div class="panel-title"><div><span class="sensor-dot camera"></span><h3>Camera</h3></div><div><b id="cameraSeq">seq —</b><small id="cameraTime">sensor —</small></div></div>
           <canvas id="cameraCanvas" width="760" height="360"></canvas>
-          <div class="canvas-overlay"><span id="cameraSource">LIVE INPUT</span><span>1920×1080 · BGR8 · 2.0 MB</span></div>
+          <div class="canvas-overlay"><span id="cameraSource">LIVE INPUT</span><span>640×360 · RGB8 · 691.2 KB</span></div>
         </article>
 
         <article class="panel sensor-panel lidar-panel">
           <div class="panel-title"><div><span class="sensor-dot lidar"></span><h3>LiDAR</h3></div><div><b id="lidarSeq">seq —</b><small id="lidarTime">sensor —</small></div></div>
           <canvas id="lidarCanvas" width="520" height="360"></canvas>
-          <div class="canvas-overlay"><span>POINTCLOUD2</span><span>64K points · XYZI</span></div>
+          <div class="canvas-overlay"><span>POINTCLOUD2-LIKE</span><span>12K points · XYZI float32</span></div>
         </article>
 
         <article class="panel sensor-panel imu-panel">
@@ -105,13 +107,14 @@
           <div class="fault-grid">
             <button class="fault-card" data-fault="congestion"><b>磁盘拥堵</b><span>Writer 降至 20 MB/s，观察队列上涨</span><em>OFF</em></button>
             <button class="fault-card" data-fault="network"><b>DDS 丢包</b><span>传输层随机丢弃约 3% 消息</span><em>OFF</em></button>
-            <button class="fault-card" data-fault="clock"><b>时钟漂移</b><span>LiDAR 注入 +120 ms Offset</span><em>OFF</em></button>
+            <button class="fault-card" data-fault="clock"><b>时钟漂移</b><span>LiDAR 注入 60 ms Offset + 20,000 ppm Drift</span><em>OFF</em></button>
+            <button class="fault-card" data-fault="corruption"><b>Payload 篡改</b><span>每秒翻转 Camera Payload 的 1 个字节</span><em>OFF</em></button>
             <button class="fault-card" data-fault="imuStop"><b>IMU 停发</b><span>停止 IMU 3 秒后自动恢复</span><em>TRIGGER</em></button>
           </div>
         </article>
 
         <article class="panel replay-panel">
-          <div class="section-heading"><div><span class="eyebrow">REPLAY CONTROL</span><h2>原时序回放</h2></div><span class="concept-tag">MVP: memory-backed MCAP contract</span></div>
+          <div class="section-heading"><div><span class="eyebrow">REPLAY CONTROL</span><h2>原时序回放</h2></div><span class="concept-tag">8 MB Chunk · Message Index · K-way Merge</span></div>
           <div class="replay-controls">
             <label>倍速<select id="speedSelect"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
             <label>同步窗口<input id="syncWindow" type="range" min="20" max="160" value="55"><output id="syncWindowValue">55 ms</output></label>

@@ -93,7 +93,7 @@ main { width: min(1540px, calc(100% - 48px)); margin: 24px auto 60px; }
 .flow-arrow::after { content: ""; position: absolute; right: 0; top: -3px; width: 7px; height: 7px; border-top: 2px solid #aab7bc; border-right: 2px solid #aab7bc; transform: rotate(45deg); }
 .flow-arrow em { position: absolute; width: 11px; height: 2px; background: var(--teal); animation: flow 1.5s linear infinite; }
 
-.metrics-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; margin: 18px 0; }
+.metrics-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 18px 0; }
 .metric-card { background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: 18px; box-shadow: 0 9px 24px rgba(22,38,44,.05); }
 .metric-card > span { color: var(--muted); display: block; font-size: 11px; }
 .metric-card strong { display: block; font: 750 26px ui-monospace, SFMono-Regular, Consolas, monospace; letter-spacing: -.06em; margin: 10px 0 4px; }

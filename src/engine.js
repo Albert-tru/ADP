@@ -3,12 +3,18 @@ import {
   BoundedByteQueue,
   SENSOR_CONFIGS,
   clamp,
-  deterministicChecksum,
-  mergeByTime,
   percentile
 } from "./core.js";
+import { BufferPool } from "./payload/buffer-pool.js";
+import { CameraPayloadGenerator, CAMERA_PAYLOAD_BYTES } from "./payload/camera-payload.js";
+import { createFrameEnvelope, FAULT_FLAGS } from "./payload/envelope.js";
+import { ImuPayloadGenerator, IMU_PAYLOAD_BYTES, decodeImuPayload } from "./payload/imu-payload.js";
+import { LidarPayloadGenerator, LIDAR_PAYLOAD_BYTES } from "./payload/lidar-payload.js";
+import { DeterministicRandom, SensorClock } from "./payload/sensor-clock.js";
+import { ChunkReader } from "./storage/chunk-reader.js";
+import { ChunkStore } from "./storage/chunk-store.js";
+import { ChunkWriter } from "./storage/chunk-writer.js";
 
-const randomBetween = (min, max) => min + Math.random() * (max - min);
 const now = () => performance.now();
 
 function createStats() {
@@ -19,7 +25,10 @@ function createStats() {
     replayed: { camera: 0, lidar: 0, imu: 0 },
     ddsDropped: 0,
     queueDropped: 0,
-    logicalBytesInWindow: 0,
+    poolDropped: 0,
+    crcFailures: 0,
+    corruptedInjected: 0,
+    actualBytesInWindow: 0,
     writeLatencies: []
   };
 }
@@ -32,27 +41,50 @@ export class ADPEngine extends EventTarget {
     this.recording = true;
     this.simTime = 0;
     this.realLast = now();
-    this.startedAt = this.realLast;
     this.nextDue = { camera: 0, lidar: 0, imu: 0 };
     this.sequences = { camera: 0, lidar: 0, imu: 0 };
+    this.random = new DeterministicRandom("adp-transport");
     this.transport = [];
+    this.clocks = {
+      camera: new SensorClock({ sensor: "camera", offsetMs: 3, jitterMs: 0.7, seed: "adp" }),
+      lidar: new SensorClock({ sensor: "lidar", offsetMs: -2, jitterMs: 0.7, seed: "adp" }),
+      imu: new SensorClock({ sensor: "imu", offsetMs: 0, jitterMs: 0.35, seed: "adp" })
+    };
+    this.generators = {
+      camera: new CameraPayloadGenerator(),
+      lidar: new LidarPayloadGenerator(),
+      imu: new ImuPayloadGenerator()
+    };
+    this.pools = {
+      camera: new BufferPool({ name: "camera", slotCount: 48, slotBytes: CAMERA_PAYLOAD_BYTES }),
+      lidar: new BufferPool({ name: "lidar", slotCount: 48, slotBytes: LIDAR_PAYLOAD_BYTES }),
+      imu: new BufferPool({ name: "imu", slotCount: 256, slotBytes: IMU_PAYLOAD_BYTES })
+    };
     this.queues = Object.fromEntries(Object.entries(SENSOR_CONFIGS).map(([sensor, config]) => [
       sensor,
       new BoundedByteQueue({ maxItems: sensor === "imu" ? 512 : 64, maxBytes: config.queueBytes, policy: "drop-oldest" })
     ]));
     this.writerCredit = 0;
     this.writerCursor = 0;
-    this.recorded = [];
-    this.recordedBytes = 0;
-    this.recordingStart = null;
-    this.recordingEnd = null;
-    this.replay = { index: 0, time: 0, speed: 1, baseLogTime: 0, messages: [], duration: 0 };
+    this.chunkStore = new ChunkStore({ maxBytes: 256 * 1024 * 1024 });
+    this.chunkWriter = new ChunkWriter({ store: this.chunkStore, targetBytes: 8 * 1024 * 1024 });
+    this.reader = null;
+    this.replay = {
+      cursor: null,
+      pending: null,
+      index: 0,
+      time: 0,
+      speed: 1,
+      baseLogTime: 0,
+      duration: 0,
+      total: 0
+    };
     this.synchronizer = new ApproximateSynchronizer(55);
     this.stats = createStats();
     this.latest = { camera: null, lidar: null, imu: null };
     this.imuHistory = [];
     this.events = [];
-    this.faults = { congestion: false, network: false, clock: false, imuStopUntil: 0 };
+    this.faults = { congestion: false, network: false, clock: false, corruption: false, imuStopUntil: 0 };
     this.metrics = { throughputMBps: 0, lastThroughputAt: now(), lastSnapshotBytes: 0 };
     this.frame = null;
   }
@@ -103,47 +135,43 @@ export class ADPEngine extends EventTarget {
   publishSensor(sensor, idealTime) {
     const config = SENSOR_CONFIGS[sensor];
     const sequence = this.sequences[sensor]++;
-    const jitter = randomBetween(-0.7, 0.7);
-    let offset = sensor === "camera" ? 3 : sensor === "lidar" ? -2 : 0;
-    if (this.faults.clock && sensor === "lidar") offset += 120;
-    const sensorTime = idealTime + offset + jitter;
-    const message = {
+    const lease = this.pools[sensor].acquire();
+    if (!lease) {
+      this.stats.poolDropped += 1;
+      if (sequence % config.rateHz === 0) this.log(`Buffer Pool 耗尽，跳过 ${sensor} #${sequence}`, "warn");
+      return;
+    }
+
+    const clock = this.clocks[sensor].sample(idealTime);
+    const generated = sensor === "imu"
+      ? this.generators.imu.generate({ sensorTimeMs: clock.sensorTimeMs, target: lease.bytes })
+      : this.generators[sensor].generate({ sequence, target: lease.bytes });
+    const faultFlags = this.faults.clock && sensor === "lidar" ? FAULT_FLAGS.CLOCK_DRIFT : FAULT_FLAGS.NONE;
+    const message = createFrameEnvelope({
       sensor,
       topic: config.topic,
       sequence,
-      sensorTime,
-      publishTime: this.simTime,
-      logTime: null,
-      enqueueTime: null,
-      writeTime: null,
-      payloadBytes: config.payloadBytes,
-      checksum: deterministicChecksum(sensor, sequence),
-      source: "live",
-      signal: this.makeSignal(sensor, sensorTime)
-    };
+      sensorTimeNs: clock.sensorTimeNs,
+      publishTimeMs: this.simTime,
+      descriptor: generated.descriptor,
+      payload: generated.payload,
+      faultFlags,
+      bufferLease: lease
+    });
+    lease.markQueued();
     this.stats.published[sensor] += 1;
-    this.stats.logicalBytesInWindow += config.payloadBytes;
+    this.stats.actualBytesInWindow += message.payload.byteLength;
 
-    if (this.faults.network && Math.random() < 0.03) {
+    if (this.faults.network && this.random.next() < 0.03) {
       this.stats.ddsDropped += 1;
+      lease.recycle();
       this.log(`DDS 丢弃 ${sensor} #${sequence}`, "warn");
       return;
     }
 
-    const latency = randomBetween(2, 8) + (this.faults.network ? randomBetween(0, 16) : 0);
+    const latency = this.random.between(2, 8) + (this.faults.network ? this.random.between(0, 16) : 0);
+    if (this.faults.network) message.faultFlags |= FAULT_FLAGS.NETWORK_DELAY;
     this.transport.push({ deliverAt: this.simTime + latency, message });
-  }
-
-  makeSignal(sensor, time) {
-    const t = time / 1000;
-    if (sensor === "imu") {
-      return {
-        x: Math.sin(t * 2.1) * 0.7 + Math.sin(t * 8) * 0.08,
-        y: Math.cos(t * 1.4) * 0.45,
-        z: Math.sin(t * 0.75) * 0.28
-      };
-    }
-    return { phase: t };
   }
 
   deliverTransport() {
@@ -156,22 +184,32 @@ export class ADPEngine extends EventTarget {
   }
 
   receive(message) {
+    message.logTimeMs = this.simTime;
     message.logTime = this.simTime;
+    message.enqueueTimeMs = this.simTime;
     message.enqueueTime = this.simTime;
     this.stats.received[message.sensor] += 1;
     this.latest[message.sensor] = message;
     this.synchronizer.feed(message);
-    if (message.sensor === "imu") {
-      this.imuHistory.push({ ...message.signal, time: message.sensorTime });
-      if (this.imuHistory.length > 220) this.imuHistory.shift();
-    }
+    if (message.sensor === "imu") this.appendImuHistory(message);
 
     const result = this.queues[message.sensor].push(message);
-    if (!result.accepted || result.dropped) {
+    if (result.dropped) {
       this.stats.queueDropped += 1;
-      const dropped = result.dropped || message;
-      this.log(`Queue 丢弃 ${dropped.sensor} #${dropped.sequence}`, "warn");
+      result.dropped.bufferLease?.recycle();
+      this.log(`Queue 丢弃 ${result.dropped.sensor} #${result.dropped.sequence}`, "warn");
     }
+  }
+
+  appendImuHistory(message) {
+    const decoded = decodeImuPayload(message.payload);
+    this.imuHistory.push({
+      x: decoded.linearAcceleration.x,
+      y: decoded.linearAcceleration.y,
+      z: decoded.angularVelocity.z,
+      time: message.sensorTime
+    });
+    if (this.imuHistory.length > 220) this.imuHistory.shift();
   }
 
   drainWriter(delta) {
@@ -181,20 +219,23 @@ export class ADPEngine extends EventTarget {
     let guard = 0;
     while (guard < 1000) {
       let wrote = false;
-      for (let i = 0; i < sensors.length; i += 1) {
-        const sensor = sensors[(this.writerCursor + i) % sensors.length];
+      for (let index = 0; index < sensors.length; index += 1) {
+        const sensor = sensors[(this.writerCursor + index) % sensors.length];
         const queue = this.queues[sensor];
-        const next = queue.items[0];
-        if (next && next.payloadBytes <= this.writerCredit) {
+        const next = queue.peek();
+        if (next && next.payload.byteLength <= this.writerCredit) {
           const message = queue.shift();
-          this.writerCredit -= message.payloadBytes;
+          message.bufferLease?.markWriting();
+          this.writerCredit -= message.payload.byteLength;
+          message.writeTimeMs = this.simTime;
           message.writeTime = this.simTime;
+          this.maybeCorrupt(message);
           this.stats.written[sensor] += 1;
-          const latency = message.writeTime - message.publishTime;
-          this.stats.writeLatencies.push(latency);
+          this.stats.writeLatencies.push(message.writeTimeMs - message.publishTimeMs);
           if (this.stats.writeLatencies.length > 800) this.stats.writeLatencies.shift();
-          if (this.recording) this.record(message);
-          this.writerCursor = (this.writerCursor + i + 1) % sensors.length;
+          if (this.recording) this.chunkWriter.append(message);
+          message.bufferLease?.recycle();
+          this.writerCursor = (this.writerCursor + index + 1) % sensors.length;
           wrote = true;
           break;
         }
@@ -205,72 +246,66 @@ export class ADPEngine extends EventTarget {
     this.writerCredit = Math.min(this.writerCredit, 12_000_000);
   }
 
-  record(message) {
-    const copy = {
-      sensor: message.sensor,
-      topic: message.topic,
-      sequence: message.sequence,
-      sensorTime: message.sensorTime,
-      publishTime: message.publishTime,
-      logTime: message.logTime,
-      writeTime: message.writeTime,
-      payloadBytes: message.payloadBytes,
-      checksum: message.checksum,
-      signal: message.signal
-    };
-    if (this.recordingStart === null) this.recordingStart = copy.logTime;
-    this.recordingEnd = copy.logTime;
-    this.recorded.push(copy);
-    this.recordedBytes += copy.payloadBytes;
-    if (this.recorded.length > 30_000) {
-      const removed = this.recorded.splice(0, 1000);
-      this.recordedBytes -= removed.reduce((sum, item) => sum + item.payloadBytes, 0);
-      this.recordingStart = this.recorded[0]?.logTime ?? null;
-    }
+  maybeCorrupt(message) {
+    if (!this.faults.corruption || message.sensor !== "camera" || message.sequence % 30 !== 0) return;
+    const index = (message.sequence * 7919) % message.payload.byteLength;
+    message.payload[index] ^= 0xff;
+    message.faultFlags |= FAULT_FLAGS.PAYLOAD_CORRUPTED;
+    this.stats.corruptedInjected += 1;
+    this.log(`已篡改 Camera #${message.sequence} 的 1 个字节`, "warn");
   }
 
   tickReplay(delta) {
-    if (!this.replay.messages.length) return;
+    if (!this.replay.pending) return;
     this.replay.time += delta * 1000 * this.replay.speed;
-    while (this.replay.index < this.replay.messages.length) {
-      const message = this.replay.messages[this.replay.index];
-      const offset = message.logTime - this.replay.baseLogTime;
+    while (this.replay.pending) {
+      const { envelope, integrity } = this.replay.pending;
+      const offset = envelope.logTimeMs - this.replay.baseLogTime;
       if (offset > this.replay.time) break;
-      const replayed = { ...message, source: "replay" };
-      this.latest[replayed.sensor] = replayed;
-      this.stats.replayed[replayed.sensor] += 1;
-      this.synchronizer.feed(replayed);
-      if (replayed.sensor === "imu") {
-        this.imuHistory.push({ ...replayed.signal, time: replayed.sensorTime });
-        if (this.imuHistory.length > 220) this.imuHistory.shift();
-      }
+      envelope.integrity = integrity;
+      this.latest[envelope.sensor] = envelope;
+      this.stats.replayed[envelope.sensor] += 1;
+      if (!integrity.ok) this.stats.crcFailures += 1;
+      this.synchronizer.feed(envelope);
+      if (envelope.sensor === "imu") this.appendImuHistory(envelope);
       this.replay.index += 1;
+      this.replay.pending = this.replay.cursor.next();
     }
-    if (this.replay.index >= this.replay.messages.length) {
+    if (!this.replay.pending) {
       this.running = false;
-      this.log("回放完成：已按 log_time 发布全部消息", "ok");
+      this.log(`回放完成：CRC 失败 ${this.stats.crcFailures} 条`, this.stats.crcFailures ? "warn" : "ok");
     }
   }
 
+  releaseLiveBuffers() {
+    for (const packet of this.transport) packet.message.bufferLease?.recycle();
+    this.transport.length = 0;
+    for (const queue of Object.values(this.queues)) queue.clear((message) => message.bufferLease?.recycle());
+  }
+
   startReplay() {
-    if (this.recorded.length < 3) {
+    this.chunkWriter.flush();
+    this.reader = new ChunkReader(this.chunkStore);
+    if (this.reader.messageCount < 3) {
       this.log("录制数据不足，至少等待几秒后再回放", "warn");
       return false;
     }
     this.mode = "replay";
     this.running = true;
     this.recording = false;
-    this.transport.length = 0;
-    Object.values(this.queues).forEach((queue) => queue.clear());
+    this.releaseLiveBuffers();
     this.synchronizer.reset();
     this.imuHistory.length = 0;
-    this.replay.messages = mergeByTime(this.recorded, "logTime");
-    this.replay.baseLogTime = this.replay.messages[0].logTime;
-    this.replay.duration = this.replay.messages.at(-1).logTime - this.replay.baseLogTime;
+    this.replay.cursor = this.reader.createCursor();
+    this.replay.pending = this.replay.cursor.next();
+    this.replay.baseLogTime = this.reader.firstLogTimeMs;
+    this.replay.duration = this.reader.lastLogTimeMs - this.reader.firstLogTimeMs;
+    this.replay.total = this.reader.messageCount;
     this.replay.index = 0;
     this.replay.time = 0;
     this.stats.replayed = { camera: 0, lidar: 0, imu: 0 };
-    this.log(`开始回放 ${this.replay.messages.length} 条消息`, "ok");
+    this.stats.crcFailures = 0;
+    this.log(`开始从 ${this.chunkStore.chunks.length} 个 Chunk 流式回放 ${this.replay.total} 条消息`, "ok");
     return true;
   }
 
@@ -278,8 +313,10 @@ export class ADPEngine extends EventTarget {
     this.mode = "live";
     this.running = true;
     this.recording = true;
+    this.replay.cursor = null;
+    this.replay.pending = null;
     this.synchronizer.reset();
-    this.log("切回实时采集并继续录制", "ok");
+    this.log("切回实时采集并继续写入 Chunk", "ok");
   }
 
   togglePause() {
@@ -288,11 +325,12 @@ export class ADPEngine extends EventTarget {
   }
 
   clearRecording() {
-    this.recorded.length = 0;
-    this.recordedBytes = 0;
-    this.recordingStart = null;
-    this.recordingEnd = null;
-    this.log("已清空内存录制数据集", "info");
+    if (this.mode === "replay") this.resumeLive();
+    this.chunkWriter.clear();
+    this.reader = null;
+    this.stats.crcFailures = 0;
+    this.stats.corruptedInjected = 0;
+    this.log("已清空 Chunk Store 与消息索引", "info");
   }
 
   setReplaySpeed(speed) {
@@ -301,21 +339,17 @@ export class ADPEngine extends EventTarget {
   }
 
   seekReplay(ratio) {
-    if (this.mode !== "replay" || !this.replay.messages.length) return;
+    if (this.mode !== "replay" || !this.reader) return;
     const clamped = clamp(ratio, 0, 1);
     this.replay.time = this.replay.duration * clamped;
     const target = this.replay.baseLogTime + this.replay.time;
-    let low = 0;
-    let high = this.replay.messages.length;
-    while (low < high) {
-      const mid = (low + high) >> 1;
-      if (this.replay.messages[mid].logTime < target) low = mid + 1;
-      else high = mid;
-    }
-    this.replay.index = low;
+    this.replay.cursor = this.reader.createCursor(target);
+    this.replay.pending = this.replay.cursor.next();
+    this.replay.index = this.reader.countBefore(target);
     this.synchronizer.reset();
     this.imuHistory.length = 0;
-    this.log(`跳转到 ${(this.replay.time / 1000).toFixed(1)}s`, "info");
+    this.stats.crcFailures = 0;
+    this.log(`索引跳转到 ${(this.replay.time / 1000).toFixed(1)}s`, "info");
   }
 
   setSyncWindow(value) {
@@ -329,7 +363,10 @@ export class ADPEngine extends EventTarget {
       return true;
     }
     this.faults[name] = !this.faults[name];
-    const labels = { congestion: "磁盘拥堵", network: "DDS 丢包", clock: "LiDAR 时钟漂移" };
+    if (name === "clock") {
+      this.clocks.lidar.setFault(this.faults.clock ? { offsetMs: 60, driftPpm: 20_000 } : {});
+    }
+    const labels = { congestion: "磁盘拥堵", network: "DDS 丢包", clock: "LiDAR 时钟漂移", corruption: "Payload 单字节篡改" };
     this.log(`${labels[name]} ${this.faults[name] ? "已开启" : "已关闭"}`, this.faults[name] ? "warn" : "ok");
     return this.faults[name];
   }
@@ -338,11 +375,30 @@ export class ADPEngine extends EventTarget {
     const current = now();
     if (current - this.metrics.lastThroughputAt >= 1000) {
       const elapsed = (current - this.metrics.lastThroughputAt) / 1000;
-      const bytes = this.stats.logicalBytesInWindow - this.metrics.lastSnapshotBytes;
+      const bytes = this.stats.actualBytesInWindow - this.metrics.lastSnapshotBytes;
       this.metrics.throughputMBps = bytes / elapsed / 1_000_000;
-      this.metrics.lastSnapshotBytes = this.stats.logicalBytesInWindow;
+      this.metrics.lastSnapshotBytes = this.stats.actualBytesInWindow;
       this.metrics.lastThroughputAt = current;
     }
+  }
+
+  recordingSummary() {
+    const stored = this.chunkStore.summary();
+    const pending = this.chunkWriter.pendingSummary();
+    const firstLogTimeMs = stored.firstLogTimeMs ?? pending.firstLogTimeMs;
+    const lastLogTimeMs = pending.lastLogTimeMs ?? stored.lastLogTimeMs;
+    return {
+      chunkCount: stored.chunkCount,
+      messageCount: stored.messageCount + pending.messageCount,
+      payloadBytes: stored.payloadBytes + pending.payloadBytes,
+      storageBytes: stored.storageBytes + pending.payloadBytes,
+      pendingBytes: pending.payloadBytes,
+      firstLogTimeMs,
+      lastLogTimeMs,
+      duration: firstLogTimeMs === null || lastLogTimeMs === null ? 0 : Math.max(0, (lastLogTimeMs - firstLogTimeMs) / 1000),
+      evictedChunks: stored.evictedChunks,
+      evictedMessages: stored.evictedMessages
+    };
   }
 
   log(text, type = "info") {
@@ -351,9 +407,9 @@ export class ADPEngine extends EventTarget {
   }
 
   snapshot() {
-    const totalBytes = Object.values(this.queues).reduce((sum, queue) => sum + queue.bytes, 0);
-    const maxBytes = Object.values(this.queues).reduce((sum, queue) => sum + queue.maxBytes, 0);
-    const duration = this.recordingStart === null ? 0 : Math.max(0, (this.recordingEnd - this.recordingStart) / 1000);
+    const queueBytes = Object.values(this.queues).reduce((sum, queue) => sum + queue.bytes, 0);
+    const queueMaxBytes = Object.values(this.queues).reduce((sum, queue) => sum + queue.maxBytes, 0);
+    const recording = this.recordingSummary();
     return {
       mode: this.mode,
       running: this.running,
@@ -369,12 +425,14 @@ export class ADPEngine extends EventTarget {
         highWaterBytes: queue.highWaterBytes,
         dropped: queue.dropped
       }])),
-      queueBytes: totalBytes,
-      queueMaxBytes: maxBytes,
-      queueRatio: totalBytes / maxBytes,
-      recordedCount: this.recorded.length,
-      recordedBytes: this.recordedBytes,
-      recordedDuration: duration,
+      pools: Object.fromEntries(Object.entries(this.pools).map(([sensor, pool]) => [sensor, pool.snapshot()])),
+      queueBytes,
+      queueMaxBytes,
+      queueRatio: queueMaxBytes ? queueBytes / queueMaxBytes : 0,
+      recordedCount: recording.messageCount,
+      recordedBytes: recording.payloadBytes,
+      recordedDuration: recording.duration,
+      storage: recording,
       stats: this.stats,
       throughputMBps: this.metrics.throughputMBps,
       writeP99: percentile(this.stats.writeLatencies, 99),
@@ -384,7 +442,14 @@ export class ADPEngine extends EventTarget {
         p99: this.synchronizer.p99Error,
         windowMs: this.synchronizer.windowMs
       },
-      replay: { ...this.replay, messages: undefined },
+      replay: {
+        index: this.replay.index,
+        time: this.replay.time,
+        speed: this.replay.speed,
+        baseLogTime: this.replay.baseLogTime,
+        duration: this.replay.duration,
+        total: this.replay.total
+      },
       faults: { ...this.faults, imuStopActive: this.simTime < this.faults.imuStopUntil },
       events: this.events
     };
